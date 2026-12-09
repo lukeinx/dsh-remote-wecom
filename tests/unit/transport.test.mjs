@@ -451,3 +451,140 @@ test('绑定成功卡片发送失败时降级为文字', async t => {
   await f.transport.inbound; await turn();
   assert.ok(f.sent.some(m => m.to === 'owner' && m.body.markdown?.content === '绑定成功，DSH Remote 已连接，发送 `帮助` 查看命令。'));
 });
+test('disconnected_event 退避重试自愈；禁用重试或重试耗尽后记 kickedAt 并告警', async t => {
+  const exhausted = [];
+  let connects = 0;
+  const f = fixture(t, {
+    kickRetryDelays: [20, 30],
+    kickStableMs: 50,
+    onKickExhausted: msg => exhausted.push(msg),
+  });
+  f.client.connect = () => { connects += 1; };
+  f.client.disconnect = () => { f.client.emit('disconnected', 'manual'); };
+
+  f.client.emit('event.disconnected_event', {});
+  assert.equal(f.transport.connected, false);
+  assert.match(f.transport.reason, /重试（1\/2）/);
+  assert.ok(!f.transport.kickedAt);
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(connects, 1);
+  f.client.emit('authenticated');
+  assert.equal(f.transport.connected, true);
+  await new Promise(r => setTimeout(r, 70));
+  assert.equal(f.transport.kickAttempts, 0);
+
+  f.client.emit('event.disconnected_event', {});
+  await new Promise(r => setTimeout(r, 35));
+  f.client.emit('authenticated');
+  f.client.emit('event.disconnected_event', {});
+  await new Promise(r => setTimeout(r, 45));
+  f.client.emit('authenticated');
+  f.client.emit('event.disconnected_event', {});
+  assert.equal(f.transport.connected, false);
+  assert.match(f.transport.reason, /被其他连接占用/);
+  assert.ok(f.transport.kickedAt > 0);
+  assert.equal(exhausted.length, 1);
+
+  // 看门狗模式（kickRetryDelays: []）：被踢立即设 kickedAt，不重试
+  let wdConnects = 0;
+  const wd = fixture(t, {kickRetryDelays: []});
+  wd.client.connect = () => { wdConnects += 1; };
+  wd.client.disconnect = () => { wd.client.emit('disconnected', 'manual'); };
+  wd.client.emit('event.disconnected_event', {});
+  assert.ok(wd.transport.kickedAt > 0);
+  assert.match(wd.transport.reason, /被其他连接占用/);
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(wdConnects, 0);
+});
+test('转发乱序聚合：文先图后、多图穿插与慢下载均合并为单次投递', async t => {
+  const calls = [];
+  let downloadDelay = 0;
+  const f = fixture(t, {
+    textCoalesceMs: 80,
+    mediaTailMs: 40,
+    maxCoalesceMs: 400,
+    onMessage: async (text, files, ack) => {
+      calls.push({text, files});
+      ack.media = true;
+      return 'ok';
+    },
+  });
+  f.transport.connected = true;
+  const origDownload = f.client.downloadFile;
+  f.client.downloadFile = async (...args) => {
+    if (downloadDelay > 0) await new Promise(r => setTimeout(r, downloadDelay));
+    return origDownload(...args);
+  };
+
+  f.transport.accept(f.frame('c-t1', '看看这张图'));
+  await new Promise(r => setTimeout(r, 25));
+  f.transport.accept(f.frame('c-i1', '', {msgtype: 'image', image: {url: 'https://example.test/1', aeskey: 'k1'}}));
+  await f.transport.inbound;
+  await f.transport.flush();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].text, '看看这张图');
+  assert.equal(calls[0].files.length, 1);
+  assert.equal(f.transport.pendingMedia.length, 0);
+  assert.equal(f.sent.some(m => /附件已收到/.test(m.body.markdown?.content || '')), false);
+
+  calls.length = 0;
+  f.transport.accept(f.frame('c-t2', '多图分析1'));
+  await new Promise(r => setTimeout(r, 20));
+  f.transport.accept(f.frame('c-i2a', '', {msgtype: 'image', image: {url: 'https://example.test/2a', aeskey: 'k2a'}}));
+  await new Promise(r => setTimeout(r, 20));
+  f.transport.accept(f.frame('c-i2b', '', {msgtype: 'image', image: {url: 'https://example.test/2b', aeskey: 'k2b'}}));
+  await f.transport.inbound;
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].text, '多图分析1');
+  assert.equal(calls[0].files.length, 2);
+
+  calls.length = 0;
+  f.transport.accept(f.frame('c-i3a', '', {msgtype: 'image', image: {url: 'https://example.test/3a', aeskey: 'k3a'}}));
+  await new Promise(r => setTimeout(r, 15));
+  f.transport.accept(f.frame('c-t3', '多图分析2'));
+  await new Promise(r => setTimeout(r, 20));
+  f.transport.accept(f.frame('c-i3b', '', {msgtype: 'image', image: {url: 'https://example.test/3b', aeskey: 'k3b'}}));
+  await f.transport.inbound;
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].text, '多图分析2');
+  assert.equal(calls[0].files.length, 2);
+
+  calls.length = 0;
+  downloadDelay = 200;
+  f.transport.accept(f.frame('c-t4', '大图分析'));
+  await new Promise(r => setTimeout(r, 20));
+  f.transport.accept(f.frame('c-i4', '', {msgtype: 'image', image: {url: 'https://example.test/4', aeskey: 'k4'}}));
+  await f.transport.inbound;
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].text, '大图分析');
+  assert.equal(calls[0].files.length, 1);
+});
+test('乱序聚合边界：连续纯文字严格保序不合并、卡片立即冲刷、不聚合指令即时派发、stop 不误触发', async t => {
+  const events = [];
+  const f = fixture(t, {
+    textCoalesceMs: 250,
+    mediaTailMs: 50,
+    maxCoalesceMs: 400,
+    shouldCoalesceText: text => text !== 'status',
+    onMessage: async text => {events.push(`msg:${text}`); return 'ok';},
+    onCard: async ({taskId}) => {events.push(`card:${taskId}`); return 'ok';},
+  });
+
+  f.transport.accept(f.frame('nc-1', 'status'));
+  await new Promise(r => setTimeout(r, 30));
+  assert.deepEqual(events, ['msg:status']);
+
+  events.length = 0;
+  f.transport.accept(f.frame('fifo-1', '第一条'));
+  f.transport.accept(f.frame('fifo-2', '第二条'));
+  f.transport.accept(f.frame('fifo-card', '', {msgtype: 'event', event: {task_id: 't-fifo', selected_items: [{option_ids: ['o']}]}}), true);
+  await f.transport.inbound;
+  assert.deepEqual(events, ['msg:第一条', 'msg:第二条', 'card:t-fifo']);
+
+  events.length = 0;
+  f.transport.accept(f.frame('stop-1', '临停消息'));
+  await new Promise(r => setTimeout(r, 20));
+  f.transport.stop();
+  await f.transport.inbound;
+  assert.deepEqual(events, []);
+});
