@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // 电脑端配置工具：只读写数据目录，运行中的插件约 5 秒内发现配置变化并重连。
+import {metricsReport} from '../lib/core/operations.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline/promises';
@@ -15,6 +16,7 @@ const USAGE = `dsh-remote-wecom ${VERSION}
 用法：
   dsh-remote-wecom setup [--bot-id ID --secret SECRET]   写入机器人凭证并生成绑定码（不带参数则交互输入）
   dsh-remote-wecom bind                                  重新生成绑定码（解除当前主人）
+  dsh-remote-wecom metrics                               查看链路指标
   dsh-remote-wecom status                                查看配置与最近日志
   dsh-remote-wecom alias [名称 目录 | rm 名称]           查看或修改目录别名
   dsh-remote-wecom watchdog install|uninstall|status     Desktop 离线看门狗（launchd）：暂存消息并后台拉起 Desktop
@@ -177,6 +179,7 @@ try {
   if (values.help || command === 'help') console.log(USAGE);
   else if (command === 'setup') await setup(dir, values);
   else if (command === 'bind') bind(dir);
+  else if (command === 'metrics') console.log(metricsReport(dir));
   else if (command === 'status') status(dir);
   else if (command === 'alias') alias(dir, rest);
   else if (command === 'watchdog') watchdog(dir, rest, values.force);

@@ -160,3 +160,20 @@ test('看门狗：Desktop 离线时暂存并拉起，插件上线后接管连接
   s.ctx.dispose();
   await until(() => !fs.existsSync(path.join(s.dir, 'alive.json')), 15000, 'heartbeat cleared');
 });
+
+test('空闲重载允许取消，完成后只有一个插件持有连接', async t => {
+  const wecom = await fakeWeCom(t);
+  const s = setup(t);
+  s.writeConfig(wecom.url);
+  s.apply();
+  await until(() => wecom.sent.includes(WELCOME));
+  wecom.say('重启 idle');
+  await until(() => wecom.sent.some(x => x.includes('已预约')));
+  wecom.say('重启 cancel');
+  await until(() => wecom.sent.some(x => x.includes('已取消')));
+  await delay(3800);
+  assert.equal(wecom.connections, 1);
+  wecom.say('重启 idle');
+  await until(() => wecom.connections === 2 && wecom.sent.includes(RESTART_NOTICE), 15000);
+  assert.equal(wecom.server.clients.size, 1);
+});

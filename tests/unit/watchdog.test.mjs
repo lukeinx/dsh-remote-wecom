@@ -6,7 +6,7 @@ import os from 'node:os';
 import {EventEmitter} from 'node:events';
 import {WeComTransport} from '../../lib/core/wecom.mjs';
 import {HEARTBEAT_FILE, KICK_BACKOFF_MS, LAUNCH_WAIT_MS, OFFLINE_WELCOME, SPOOL_TTL_MS, STALE_MS, clearHeartbeat, createWatchdog,
-  desktopEnv, heartbeatFresh, spoolCount, spoolMessage, takeLaunched, takeSpool, watchdogState, writeHeartbeat} from '../../lib/core/watchdog.mjs';
+  desktopEnv, heartbeatFresh, spoolCount, spoolMessage, takeLaunched, readSpool, watchdogState, writeHeartbeat} from '../../lib/core/watchdog.mjs';
 
 const turn = () => new Promise(r => setTimeout(r, 15));
 function fixture(t, {owner = 'owner'} = {}) {
@@ -92,10 +92,11 @@ test('看门狗：消息暂存并静默拉起一次 Desktop；卡片提示重新
   assert.match(String(f.made[0].sent[0]), /仍未上线/);
   f.dog.tick();
   assert.equal(f.made[0].sent.length, 1);
-  const entries = takeSpool(f.dir);
+  const entries = readSpool(f.dir);
   assert.deepEqual(entries.map(e => e.text), ['你好', '第二条']);
   assert.deepEqual(entries[0].files, [{local: '/tmp/a.png', name: 'a.png', kind: 'image', bytes: 3}]);
   assert.equal(entries[0].quote, 'q');
+  for (const e of entries) e.finish();
   assert.equal(spoolCount(f.dir), 0);
 });
 
@@ -156,7 +157,7 @@ test('传输层：首次连上后静默重放暂存，过期的只提示，重�
   const now = Date.now();
   spoolMessage(dir, {text: '旧', files: [], quote: '', at: now - SPOOL_TTL_MS - 1});
   spoolMessage(dir, {text: '新', files: [{local: '/tmp/x'}], quote: 'q', at: now});
-  tr.replaySpool(() => takeSpool(dir), {ttlMs: SPOOL_TTL_MS});
+  tr.replaySpool(() => readSpool(dir), {ttlMs: SPOOL_TTL_MS});
   tr.start();
   client.emit('authenticated');
   await tr.inbound;
@@ -169,4 +170,29 @@ test('传输层：首次连上后静默重放暂存，过期的只提示，重�
   client.emit('authenticated');
   await tr.inbound;
   assert.equal(calls.length, 1);
+});
+
+test('重启时核对不确定投递，剩余消息继续处理，换主人不重放', async t => {
+  const f = fixture(t);
+  f.dog.tick();
+  const {onMessage} = f.made[0].opts;
+  await onMessage('first', [], {}); f.clock.now++;
+  await onMessage('second', [], {});
+  const config = {botId: 'bot', ownerUserId: 'owner'};
+  assert.deepEqual(readSpool(f.dir, {...config, ownerUserId:'other'}), []);
+  readSpool(f.dir, config)[0].begin();
+  const calls = [], sent = [];
+  const client = Object.assign(new EventEmitter(), {
+    disconnect() {}, async sendMessage(_, msg) { sent.push(msg.markdown.content); },
+  });
+  const tr = new WeComTransport({dir:f.dir, config, client, greet:false, onMessage:async s => {
+    calls.push(s); assert.equal(spoolCount(f.dir), 1); return '';
+  }});
+  t.after(() => tr.stop());
+  tr.replaySpool(() => readSpool(f.dir, config), {ttlMs:SPOOL_TTL_MS, now:()=>f.clock.now});
+  client.emit('authenticated');
+  await tr.inbound;
+  assert.deepEqual(calls, ['second']);
+  assert.ok(sent[0].includes('状态不确定'));
+  assert.equal(spoolCount(f.dir), 0);
 });

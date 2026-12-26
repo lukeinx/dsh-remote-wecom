@@ -886,3 +886,15 @@ test('未选会话：选「新建会话」后在新会话里执行指令；停�
   await pick(g, stop, 0);
   assert.ok(g.host.calls.some(c => c[0] === 'cancel' && c[1] === 's1'));
 });
+
+test('并发列表共用一次宿主查询，完成后下一次仍刷新', async t => {
+  const f = fixture(t);
+  await tick();
+  const list = f.host.listSessions;
+  let count = 0;
+  f.host.listSessions = async () => {count++; await tick(); return list();};
+  await Promise.all([f.say('ls'), f.say('h')]);
+  assert.equal(count, 1);
+  await f.say('ls');
+  assert.equal(count, 2);
+});
